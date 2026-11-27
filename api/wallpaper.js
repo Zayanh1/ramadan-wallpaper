@@ -121,16 +121,34 @@ function xe(s) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
 }
-function skyColors(hour) {
-  if (hour < 4 || hour >= 21) return ["#010510", "#020C1E", "#030A16"];
-  if (hour < 6) return ["#030818", "#0A1438", "#0E1A42"];
-  if (hour < 8) return ["#180E30", "#4A1E4A", "#AA3828"];
-  if (hour < 18) return ["#0A1640", "#163060", "#1A3A70"];
-  if (hour < 20) return ["#180818", "#5A2010", "#C05028"];
-  return ["#060416", "#0C0820", "#080618"];
+const SKY = {
+  night: ["#010510", "#020C1E", "#030A16"],
+  predawn: ["#030818", "#0A1438", "#0E1A42"],
+  dawn: ["#180E30", "#4A1E4A", "#AA3828"],
+  day: ["#0A1640", "#163060", "#1A3A70"],
+  sunset: ["#180818", "#5A2010", "#C05028"],
+  dusk: ["#060416", "#0C0820", "#080618"],
+};
+// Sky phase from the city's actual prayer/sun times (minutes since midnight),
+// so e.g. a 5:25 PM winter sunset isn't drawn as daylight until 6 PM.
+function skyPhase(nowMin, t) {
+  const m = (s) => {
+    const { h, m } = parseHHMM(s);
+    return h * 60 + m;
+  };
+  const fajr = m(t.Fajr),
+    sunrise = m(t.Sunrise),
+    maghrib = m(t.Maghrib),
+    isha = m(t.Isha);
+  if (nowMin < fajr || nowMin >= isha) return "night";
+  if (nowMin < sunrise) return "predawn";
+  if (nowMin < sunrise + 75) return "dawn";
+  if (nowMin < maghrib - 60) return "day";
+  if (nowMin < maghrib + 20) return "sunset";
+  return "dusk";
 }
-function isNight(hour) {
-  return hour < 6 || hour >= 20;
+function isNight(phase) {
+  return phase === "night" || phase === "predawn" || phase === "dusk";
 }
 function makeStars(W, H) {
   let s = 54321;
@@ -167,12 +185,12 @@ function buildSVG({
   hijriDate,
   ramadanDay,
   city,
-  hour,
+  phase,
   gregorianDate,
   daysToRamadan = 0,
 }) {
-  const sky = skyColors(hour);
-  const night = isNight(hour);
+  const sky = SKY[phase] || SKY.night;
+  const night = isNight(phase);
   const stars = makeStars(W, H);
 
   // Layout — FIXED positioning (removed your +200 hack)
@@ -412,15 +430,16 @@ module.exports = async function handler(req, res) {
       return new Date(get("year"), get("month") - 1, get("day"));
     }
 
-    // Helper: given an IANA timezone string, return the local hour (0-23).
-    function localHourInTz(utcDate, tz) {
-      return parseInt(
-        new Intl.DateTimeFormat("en-US", {
-          timeZone: tz,
-          hour: "numeric",
-          hourCycle: "h23",
-        }).format(utcDate)
-      );
+    // Helper: minutes since local midnight in an IANA timezone.
+    function localMinutesInTz(utcDate, tz) {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: tz,
+        hour: "numeric",
+        minute: "numeric",
+        hourCycle: "h23",
+      }).formatToParts(utcDate);
+      const get = (t) => parseInt(parts.find((p) => p.type === t).value);
+      return get("hour") * 60 + get("minute");
     }
 
     const query = { city, country, state };
@@ -462,8 +481,8 @@ module.exports = async function handler(req, res) {
     const ramadanDay = isRamadan ? parseInt(h.day) || 1 : 0;
     const daysToRamadan = isRamadan ? 0 : daysUntilRamadan(localToday);
     const hijriDate = `${toAr(h.day)} ${h.month.ar} ${toAr(h.year)}`;
-    // Use the city's LOCAL hour for sky colour — NOT the server's UTC hour.
-    const hour = localHourInTz(nowUtc, cityTz);
+    // Sky colour from the city's LOCAL time vs. today's actual sun times.
+    const phase = skyPhase(localMinutesInTz(nowUtc, cityTz), todayData.timings);
 
     const formattedGregorian = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }).format(localToday).toUpperCase();
 
@@ -475,7 +494,7 @@ module.exports = async function handler(req, res) {
       hijriDate,
       ramadanDay,
       city,
-      hour,
+      phase,
       gregorianDate: formattedGregorian,
       daysToRamadan,
     });
