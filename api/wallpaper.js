@@ -1,19 +1,84 @@
 // api/wallpaper.js — ZERO DEPENDENCIES
 // THE DOT ARC: 30 dots in a clean geometric arc with state parameter support
 
-async function getPrayerTimes(city, country, date, state = "") {
+const US_STATES = {
+  AL: "Alabama", AK: "Alaska", AZ: "Arizona", AR: "Arkansas", CA: "California",
+  CO: "Colorado", CT: "Connecticut", DE: "Delaware", DC: "District of Columbia",
+  FL: "Florida", GA: "Georgia", HI: "Hawaii", ID: "Idaho", IL: "Illinois",
+  IN: "Indiana", IA: "Iowa", KS: "Kansas", KY: "Kentucky", LA: "Louisiana",
+  ME: "Maine", MD: "Maryland", MA: "Massachusetts", MI: "Michigan",
+  MN: "Minnesota", MS: "Mississippi", MO: "Missouri", MT: "Montana",
+  NE: "Nebraska", NV: "Nevada", NH: "New Hampshire", NJ: "New Jersey",
+  NM: "New Mexico", NY: "New York", NC: "North Carolina", ND: "North Dakota",
+  OH: "Ohio", OK: "Oklahoma", OR: "Oregon", PA: "Pennsylvania",
+  RI: "Rhode Island", SC: "South Carolina", SD: "South Dakota",
+  TN: "Tennessee", TX: "Texas", UT: "Utah", VT: "Vermont", VA: "Virginia",
+  WA: "Washington", WV: "West Virginia", WI: "Wisconsin", WY: "Wyoming",
+  PR: "Puerto Rico",
+};
+const COUNTRY_ALIASES = { UK: "GB", USA: "US", UAE: "AE", KSA: "SA" };
+
+async function fetchJSON(url) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
+  return res.json();
+}
+
+// Resolve a city to coordinates + IANA timezone. Aladhan's own city geocoder
+// is unreliable (returns 503 "Geocoding is temporarily unavailable" or
+// placeholder coordinates), so we geocode with Open-Meteo instead.
+const geoCache = new Map();
+async function geocode(city, country, state) {
+  const key = `${city}|${country}|${state}`.toLowerCase();
+  if (geoCache.has(key)) return geoCache.get(key);
+
+  let cc = country.toUpperCase();
+  cc = COUNTRY_ALIASES[cc] || cc;
+  const params = new URLSearchParams({ name: city, count: "20", language: "en" });
+  if (/^[A-Z]{2}$/.test(cc)) params.set("countryCode", cc);
+  const data = await fetchJSON(
+    `https://geocoding-api.open-meteo.com/v1/search?${params}`,
+  );
+  let results = data.results || [];
+  // Full country name given instead of a code (e.g. "United States")
+  if (cc && !/^[A-Z]{2}$/.test(cc))
+    results = results.filter(
+      (r) => (r.country || "").toLowerCase() === country.toLowerCase(),
+    );
+  if (state) {
+    const st = (US_STATES[state.toUpperCase()] || state).toLowerCase();
+    const inState = results.filter(
+      (r) => (r.admin1 || "").toLowerCase() === st,
+    );
+    if (inState.length) results = inState;
+  }
+  // Open-Meteo already ranks by relevance/population; take the top hit.
+  const r = results[0];
+  const loc = r
+    ? { lat: r.latitude, lon: r.longitude, tz: r.timezone || "UTC" }
+    : null;
+  if (loc) geoCache.set(key, loc);
+  return loc;
+}
+
+async function getPrayerTimes(loc, { city, country, state }, date) {
   const d = date.getDate(),
     m = date.getMonth() + 1,
     y = date.getFullYear();
-  // For US cities, append state to city name for better matching
-  const cityQuery =
-    (country === "US" || country === "USA") && state
-      ? `${city}, ${state}`
-      : city;
-  const url = `https://api.aladhan.com/v1/timingsByCity/${d}-${m}-${y}?city=${encodeURIComponent(cityQuery)}&country=${encodeURIComponent(country || "")}&method=4`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
-  const data = await res.json();
-  if (data.code !== 200) throw new Error("City not found: " + cityQuery);
+  let url;
+  if (loc) {
+    url = `https://api.aladhan.com/v1/timings/${d}-${m}-${y}?latitude=${loc.lat}&longitude=${loc.lon}&method=4&timezonestring=${encodeURIComponent(loc.tz)}`;
+  } else {
+    // Fallback: let Aladhan geocode the city itself.
+    const cityQuery = state ? `${city}, ${state}` : city;
+    url = `https://api.aladhan.com/v1/timingsByCity/${d}-${m}-${y}?city=${encodeURIComponent(cityQuery)}&country=${encodeURIComponent(country || "")}&method=4`;
+  }
+  const data = await fetchJSON(url);
+  if (data.code !== 200)
+    throw new Error(
+      loc
+        ? "Prayer times unavailable: " + (data.data || data.status)
+        : "City not found: " + city,
+    );
   return data.data;
 }
 
@@ -269,7 +334,9 @@ function buildSVG({
   font-size="${FS.dayLabel.toFixed(0)}" font-weight="300" fill="rgba(255,255,255,0.18)" letter-spacing="5">${gregorianDate} • ${
     ramadanDay > 0
       ? `DAY ${ramadanDay}/30`
-      : `RAMADAN IN ${daysToRamadan} DAY${daysToRamadan === 1 ? "" : "S"}`
+      : daysToRamadan <= 1
+        ? "RAMADAN BEGINS SOON"
+        : `RAMADAN IN ${daysToRamadan} DAYS`
   }</text>`;
 
   // DIVIDER
@@ -356,30 +423,36 @@ module.exports = async function handler(req, res) {
       );
     }
 
-    // First fetch: use the server's UTC date as a best-effort starting point
-    // (we need *some* date to query aladhan so we can learn the real timezone).
-    const utcToday = new Date(
-      Date.UTC(nowUtc.getUTCFullYear(), nowUtc.getUTCMonth(), nowUtc.getUTCDate())
-    );
+    const query = { city, country, state };
+    let loc = null;
+    try {
+      loc = await geocode(city, country, state);
+    } catch {
+      // Geocoder down — fall through to Aladhan's city lookup.
+    }
 
-    let todayData = await getPrayerTimes(city, country, utcToday, state);
-    const cityTz = todayData.meta.timezone || "UTC";
+    let cityTz = loc ? loc.tz : null;
+    let todayData;
+    if (!cityTz) {
+      // Fallback path: learn the timezone from Aladhan's response.
+      const utcToday = new Date(
+        nowUtc.getUTCFullYear(), nowUtc.getUTCMonth(), nowUtc.getUTCDate(),
+      );
+      todayData = await getPrayerTimes(null, query, utcToday);
+      cityTz = todayData.meta.timezone || "UTC";
+      if (localDateInTz(nowUtc, cityTz).getTime() !== utcToday.getTime())
+        todayData = null;
+    }
 
-    // Now we know the real timezone — re-derive today's LOCAL date.
     const localToday = localDateInTz(nowUtc, cityTz);
     const localTomorrow = new Date(localToday);
     localTomorrow.setDate(localToday.getDate() + 1);
 
     let tomorrowData;
-    // If our UTC guess matches the real local date, we can reuse todayData
-    if (utcToday.getTime() === localToday.getTime()) {
-      tomorrowData = await getPrayerTimes(city, country, localTomorrow, state);
-    } else {
-      [todayData, tomorrowData] = await Promise.all([
-        getPrayerTimes(city, country, localToday, state),
-        getPrayerTimes(city, country, localTomorrow, state),
-      ]);
-    }
+    [todayData, tomorrowData] = await Promise.all([
+      todayData || getPrayerTimes(loc, query, localToday),
+      getPrayerTimes(loc, query, localTomorrow),
+    ]);
 
     const todayIftar = parseHHMM(todayData.timings.Maghrib);
     const tomorrowSuhoor = parseHHMM(tomorrowData.timings.Fajr);
@@ -441,16 +514,30 @@ module.exports = async function handler(req, res) {
     res.status(200).send(pngBuffer);
   } catch (err) {
     // Return error as PNG
-    const errorSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="120">
-      <rect width="400" height="120" fill="#060818"/>
-      <text x="200" y="52" text-anchor="middle" fill="#D4A847" font-size="14">Error</text>
-      <text x="200" y="80" text-anchor="middle" fill="rgba(255,255,255,0.4)" font-size="11">${xe(err.message || "Unknown error")}</text>
+    // Full phone-sized image so a failure never becomes a tiny wallpaper.
+    console.error("wallpaper error:", err);
+    const errorSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
+      <rect width="${W}" height="${H}" fill="#060818"/>
+      <text x="${W / 2}" y="${H * 0.45}" text-anchor="middle" fill="#D4A847" font-size="${W * 0.05}">Couldn't load prayer times</text>
+      <text x="${W / 2}" y="${H * 0.45 + W * 0.07}" text-anchor="middle" fill="rgba(255,255,255,0.5)" font-size="${W * 0.03}">${xe(err.message || "Unknown error")}</text>
+      <text x="${W / 2}" y="${H * 0.45 + W * 0.12}" text-anchor="middle" fill="rgba(255,255,255,0.35)" font-size="${W * 0.026}">${xe(city.toUpperCase())}</text>
     </svg>`;
 
     try {
       const { Resvg } = require("@resvg/resvg-js");
+      const path = require("path");
+      const fs = require("fs");
+      const fontFiles = [
+        path.join(__dirname, "../fonts/CormorantGaramond-Variable.ttf"),
+        path.join(process.cwd(), "fonts/CormorantGaramond-Variable.ttf"),
+      ].filter((f) => fs.existsSync(f));
       const resvg = new Resvg(errorSvg, {
-        fitTo: { mode: "width", value: 400 },
+        fitTo: { mode: "width", value: W },
+        font: {
+          loadSystemFonts: false,
+          fontFiles: fontFiles.slice(0, 1),
+          defaultFontFamily: "Cormorant Garamond",
+        },
       });
       const errPng = resvg.render().asPng();
       res.setHeader("Content-Type", "image/png");
