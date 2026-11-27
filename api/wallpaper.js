@@ -17,6 +17,28 @@ async function getPrayerTimes(city, country, date, state = "") {
   return data.data;
 }
 
+// Days from `localDate` (a Date whose Y/M/D are the city's local calendar date)
+// until 1 Ramadan, using the Umm al-Qura calendar (same basis as method=4).
+function daysUntilRamadan(localDate) {
+  const fmt = new Intl.DateTimeFormat("en-u-ca-islamic-umalqura", {
+    timeZone: "UTC",
+    day: "numeric",
+    month: "numeric",
+  });
+  let t = Date.UTC(
+    localDate.getFullYear(),
+    localDate.getMonth(),
+    localDate.getDate(),
+  );
+  for (let i = 0; i <= 400; i++, t += 86400000) {
+    const p = Object.fromEntries(
+      fmt.formatToParts(new Date(t)).map((x) => [x.type, x.value]),
+    );
+    if (p.month === "9" && p.day === "1") return i;
+  }
+  return 0;
+}
+
 function parseHHMM(str) {
   const [h, m] = str.split(" ")[0].split(":").map(Number);
   return { h, m };
@@ -82,6 +104,7 @@ function buildSVG({
   city,
   hour,
   gregorianDate,
+  daysToRamadan = 0,
 }) {
   const sky = skyColors(hour);
   const night = isNight(hour);
@@ -243,7 +266,11 @@ function buildSVG({
 
   // Day label
   o += `<text x="${W / 2}" y="${(DOT_ARC_Y + DOT_ARC_H * 0.98).toFixed(0)}" text-anchor="middle"
-  font-size="${FS.dayLabel.toFixed(0)}" font-weight="300" fill="rgba(255,255,255,0.18)" letter-spacing="5">${gregorianDate} • DAY ${ramadanDay}/30</text>`;
+  font-size="${FS.dayLabel.toFixed(0)}" font-weight="300" fill="rgba(255,255,255,0.18)" letter-spacing="5">${gregorianDate} • ${
+    ramadanDay > 0
+      ? `DAY ${ramadanDay}/30`
+      : `RAMADAN IN ${daysToRamadan} DAY${daysToRamadan === 1 ? "" : "S"}`
+  }</text>`;
 
   // DIVIDER
   {
@@ -357,7 +384,10 @@ module.exports = async function handler(req, res) {
     const todayIftar = parseHHMM(todayData.timings.Maghrib);
     const tomorrowSuhoor = parseHHMM(tomorrowData.timings.Fajr);
     const h = todayData.date.hijri;
-    const ramadanDay = parseInt(h.day) || 1;
+    const isRamadan = Number(h.month.number) === 9;
+    // Outside Ramadan, no dots are filled and the label counts down instead.
+    const ramadanDay = isRamadan ? parseInt(h.day) || 1 : 0;
+    const daysToRamadan = isRamadan ? 0 : daysUntilRamadan(localToday);
     const hijriDate = `${toAr(h.day)} ${h.month.ar} ${toAr(h.year)}`;
     // Use the city's LOCAL hour for sky colour — NOT the server's UTC hour.
     const hour = localHourInTz(nowUtc, cityTz);
@@ -374,6 +404,7 @@ module.exports = async function handler(req, res) {
       city,
       hour,
       gregorianDate: formattedGregorian,
+      daysToRamadan,
     });
 
     // Convert SVG to PNG using resvg (handles fonts properly)
