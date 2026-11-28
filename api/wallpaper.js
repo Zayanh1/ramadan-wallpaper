@@ -18,9 +18,25 @@ const US_STATES = {
 };
 const COUNTRY_ALIASES = { UK: "GB", USA: "US", UAE: "AE", KSA: "SA" };
 
-async function fetchJSON(url) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(7000) });
-  return res.json();
+// Fetch JSON with retries on transient failures: network errors, timeouts,
+// HTTP 429/5xx, unparseable bodies, and Aladhan's in-body 5xx `code`.
+async function fetchJSON(url, attempts = 3) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    if (i) await new Promise((r) => setTimeout(r, 300 * 2 ** i));
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      if (res.status === 429 || res.status >= 500)
+        throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (typeof data.code === "number" && data.code >= 500)
+        throw new Error(String(data.data || data.status || data.code));
+      return data;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr;
 }
 
 // Resolve a city to coordinates + IANA timezone. Aladhan's own city geocoder
@@ -31,28 +47,38 @@ async function geocode(city, country, state) {
   const key = `${city}|${country}|${state}`.toLowerCase();
   if (geoCache.has(key)) return geoCache.get(key);
 
+  const search = async (countryCode) => {
+    const params = new URLSearchParams({ name: city, count: "20", language: "en" });
+    if (countryCode) params.set("countryCode", countryCode);
+    const data = await fetchJSON(
+      `https://geocoding-api.open-meteo.com/v1/search?${params}`,
+    );
+    return data.results || [];
+  };
+
   let cc = country.toUpperCase();
   cc = COUNTRY_ALIASES[cc] || cc;
-  const params = new URLSearchParams({ name: city, count: "20", language: "en" });
-  if (/^[A-Z]{2}$/.test(cc)) params.set("countryCode", cc);
-  const data = await fetchJSON(
-    `https://geocoding-api.open-meteo.com/v1/search?${params}`,
-  );
-  let results = data.results || [];
+  const isCode = /^[A-Z]{2}$/.test(cc);
+  let results = await search(isCode ? cc : "");
   // Full country name given instead of a code (e.g. "United States")
-  if (cc && !/^[A-Z]{2}$/.test(cc))
-    results = results.filter(
+  if (cc && !isCode) {
+    const byName = results.filter(
       (r) => (r.country || "").toLowerCase() === country.toLowerCase(),
     );
+    if (byName.length) results = byName;
+  }
+
+  let r;
   if (state) {
     const st = (US_STATES[state.toUpperCase()] || state).toLowerCase();
-    const inState = results.filter(
-      (r) => (r.admin1 || "").toLowerCase() === st,
-    );
-    if (inState.length) results = inState;
+    r = results.find((x) => (x.admin1 || "").toLowerCase() === st);
   }
-  // Open-Meteo already ranks by relevance/population; take the top hit.
-  const r = results[0];
+  // A country/state that doesn't fit the city is usually a stale form
+  // default (e.g. city changed to "Dubai" but country still "US", state
+  // "GA"). Only trust the filtered list when it agrees; otherwise take the
+  // best worldwide match. Open-Meteo ranks by relevance/population.
+  if (!r && !state && results.length) r = results[0];
+  if (!r) r = (await search(""))[0] || results[0];
   const loc = r
     ? { lat: r.latitude, lon: r.longitude, tz: r.timezone || "UTC" }
     : null;
@@ -188,6 +214,7 @@ function buildSVG({
   phase,
   gregorianDate,
   daysToRamadan = 0,
+  isEid = false,
 }) {
   const sky = SKY[phase] || SKY.night;
   const night = isNight(phase);
@@ -352,9 +379,13 @@ function buildSVG({
   font-size="${FS.dayLabel.toFixed(0)}" font-weight="300" fill="rgba(255,255,255,0.18)" letter-spacing="5">${gregorianDate} • ${
     ramadanDay > 0
       ? `DAY ${ramadanDay}/30`
-      : daysToRamadan <= 1
-        ? "RAMADAN BEGINS SOON"
-        : `RAMADAN IN ${daysToRamadan} DAYS`
+      : isEid
+        ? "EID MUBARAK"
+        : daysToRamadan === 1
+          ? "RAMADAN BEGINS TOMORROW"
+          : daysToRamadan < 1
+            ? "RAMADAN BEGINS SOON"
+            : `RAMADAN IN ${daysToRamadan} DAYS`
   }</text>`;
 
   // DIVIDER
@@ -480,6 +511,8 @@ module.exports = async function handler(req, res) {
     // Outside Ramadan, no dots are filled and the label counts down instead.
     const ramadanDay = isRamadan ? parseInt(h.day) || 1 : 0;
     const daysToRamadan = isRamadan ? 0 : daysUntilRamadan(localToday);
+    // Eid al-Fitr: first 3 days of Shawwal.
+    const isEid = Number(h.month.number) === 10 && parseInt(h.day) <= 3;
     const hijriDate = `${toAr(h.day)} ${h.month.ar} ${toAr(h.year)}`;
     // Sky colour from the city's LOCAL time vs. today's actual sun times.
     const phase = skyPhase(localMinutesInTz(nowUtc, cityTz), todayData.timings);
@@ -497,6 +530,7 @@ module.exports = async function handler(req, res) {
       phase,
       gregorianDate: formattedGregorian,
       daysToRamadan,
+      isEid,
     });
 
     // Convert SVG to PNG using resvg (handles fonts properly)
